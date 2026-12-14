@@ -40,6 +40,8 @@ interface MailStatus {
   dryRun: boolean;
   from: string | null;
   missing: string[];
+  paused?: boolean;
+  rejectedLastWeek?: number;
   dailyLimit: number;
   sentLastDay: number;
 }
@@ -428,7 +430,13 @@ function CardDetail({
           This address is on the do-not-contact list, so it won&rsquo;t be sent.
         </p>
       )}
-      {draft?.channel === "email" && !draft.sentAt && !card.doNotContact && mail && !mail.ready && (
+      {draft?.channel === "email" && !draft.sentAt && !card.doNotContact && mail?.paused && (
+        <p className="mt-2 text-sm text-red-700 dark:text-red-400">
+          Sending is paused: {mail.rejectedLastWeek} addresses were rejected for good in the last 7 days. Check the addresses before
+          sending more.
+        </p>
+      )}
+      {draft?.channel === "email" && !draft.sentAt && !card.doNotContact && mail && !mail.ready && !mail.paused && (
         <p className="mt-2 text-xs text-zinc-500">
           Sending from the app isn&rsquo;t set up (needs {mail.missing.join(", ")} in .env); use Open in email app meanwhile.
         </p>

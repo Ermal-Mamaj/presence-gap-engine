@@ -1,3 +1,4 @@
+import { promises as dns } from "node:dns";
 import nodemailer, { type Transporter } from "nodemailer";
 import type { PrismaClient } from "@/generated/prisma/client";
 import { normalizeEmail } from "./contacts";
@@ -20,6 +21,11 @@ import { markOutreachSent } from "./leads";
  *   the sending domain's reputation.
  * - MAIL_DRY_RUN=1: build the email exactly as it would be sent, but don't
  *   send it or mark it sent.
+ * - MAIL_BOUNCE_LIMIT: percent of the last 7 days' attempts the server may
+ *   reject for good before sending pauses, default 5 (and at least 3
+ *   rejections). Set 0 to turn the pause off.
+ *
+ * An address whose domain has no mail server is refused before sending.
  */
 
 export interface MailConfig {
@@ -28,16 +34,19 @@ export interface MailConfig {
   optOut: string | null;
   dailyLimit: number;
   dryRun: boolean;
+  bouncePercent: number;
 }
 
 export function mailConfig(): MailConfig {
   const limit = Number(process.env.MAIL_DAILY_LIMIT);
+  const bounce = Number(process.env.MAIL_BOUNCE_LIMIT ?? "5");
   return {
     smtpUrl: process.env.SMTP_URL?.trim() || null,
     from: process.env.MAIL_FROM?.trim() || null,
     optOut: process.env.MAIL_OPT_OUT?.trim() || null,
     dailyLimit: Number.isInteger(limit) && limit > 0 ? limit : 20,
     dryRun: process.env.MAIL_DRY_RUN === "1",
+    bouncePercent: Number.isFinite(bounce) && bounce >= 0 ? bounce : 5,
   };
 }
 
@@ -56,6 +65,60 @@ function sentInLastDay(prisma: PrismaClient, now: Date) {
   return prisma.outreach.count({ where: { sentVia: "app_email", sentAt: { gt: new Date(now.getTime() - DAY_MS) } } });
 }
 
+const WEEK_MS = 7 * DAY_MS;
+const MIN_REJECTIONS = 3;
+
+/**
+ * Whether too many recent sends were rejected for good. Only the server's
+ * permanent answers count (a timeout says nothing about the address), and
+ * never fewer than three, so one typo can't stop all sending.
+ */
+async function bounceHealth(prisma: PrismaClient, config: MailConfig, now: Date) {
+  const since = new Date(now.getTime() - WEEK_MS);
+  const [rejected, sent] = await Promise.all([
+    prisma.sendFailure.count({ where: { createdAt: { gt: since } } }),
+    prisma.outreach.count({ where: { sentVia: "app_email", sentAt: { gt: since } } }),
+  ]);
+  const paused =
+    config.bouncePercent > 0 && rejected >= MIN_REJECTIONS && (rejected / (rejected + sent)) * 100 > config.bouncePercent;
+  return { paused, rejected };
+}
+
+export type MxResolver = (domain: string) => Promise<unknown[]>;
+
+async function resolveMailHosts(domain: string): Promise<unknown[]> {
+  try {
+    return await dns.resolveMx(domain);
+  } catch (err) {
+    // No MX record: a domain with only an address record still receives mail.
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENODATA" && code !== "ENOTFOUND") throw err;
+    return [...(await dns.resolve4(domain).catch(() => [])), ...(await dns.resolve6(domain).catch(() => []))];
+  }
+}
+
+/**
+ * Whether the address's domain can receive mail at all. Only a definite
+ * "no such domain / no mail server" answer says no; a timeout or a failing
+ * resolver lets the send go on, since it says nothing about the address.
+ */
+export async function domainAcceptsMail(email: string, resolve: MxResolver = resolveMailHosts): Promise<boolean> {
+  const domain = email.split("@")[1]?.toLowerCase();
+  if (!domain) return false;
+  try {
+    return (await resolve(domain)).length > 0;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code !== "ENODATA" && code !== "ENOTFOUND";
+  }
+}
+
+/** A permanent rejection by the mail server: SMTP 5xx. */
+function permanentCode(err: unknown): number | null {
+  const code = (err as { responseCode?: unknown })?.responseCode;
+  return typeof code === "number" && code >= 500 && code < 600 ? code : null;
+}
+
 export interface MailStatus {
   ready: boolean;
   dryRun: boolean;
@@ -63,14 +126,20 @@ export interface MailStatus {
   missing: string[];
   dailyLimit: number;
   sentLastDay: number;
+  /** Sending is paused because too many recent addresses were rejected for good. */
+  paused: boolean;
+  rejectedLastWeek: number;
 }
 
 /** Whether the app can send right now, and why not if it can't. */
 export async function mailStatus(prisma: PrismaClient, now = new Date()): Promise<MailStatus> {
   const config = mailConfig();
   const missing = missingSettings(config);
+  const health = await bounceHealth(prisma, config, now);
   return {
-    ready: missing.length === 0,
+    ready: missing.length === 0 && !health.paused,
+    paused: health.paused,
+    rejectedLastWeek: health.rejected,
     dryRun: config.dryRun,
     from: config.from,
     missing,
@@ -88,6 +157,8 @@ export type MailErrorKind =
   | "do_not_contact"
   | "not_configured"
   | "daily_limit"
+  | "no_mail_server"
+  | "paused"
   | "outdated"
   | "send_failed"
   | "sent_not_recorded";
@@ -163,7 +234,7 @@ function addressOf(from: string): string {
 export async function sendDraftEmail(
   prisma: PrismaClient,
   outreachId: string,
-  options: { today?: string; now?: Date; transport?: Transporter } = {}
+  options: { today?: string; now?: Date; transport?: Transporter; resolveMx?: MxResolver } = {}
 ): Promise<SendOutcome> {
   const lock = sending();
   if (lock.has(outreachId)) throw new MailError("in_progress", "This email is already being sent.");
@@ -190,6 +261,9 @@ export async function sendDraftEmail(
     if (missing.length) {
       throw new MailError("not_configured", `Sending isn't set up. Set ${missing.join(", ")} in .env.`);
     }
+    if (!(await domainAcceptsMail(to, options.resolveMx))) {
+      throw new MailError("no_mail_server", `${to.split("@")[1]} has no mail server, so ${to} can't receive email.`);
+    }
     const subject = draft.subject ?? "";
     const text = `${draft.body}\n\n${config.optOut}`;
     const message = {
@@ -204,6 +278,12 @@ export async function sendDraftEmail(
     const transport =
       options.transport ?? nodemailer.createTransport(config.dryRun ? { jsonTransport: true } : config.smtpUrl!);
     return oneAtATime(async () => {
+      if (!config.dryRun && (await bounceHealth(prisma, config, now)).paused) {
+        throw new MailError(
+          "paused",
+          "Sending is paused: too many recent addresses were rejected by their mail servers. Check the addresses, or raise MAIL_BOUNCE_LIMIT."
+        );
+      }
       if ((await sentInLastDay(prisma, now)) >= config.dailyLimit) {
         throw new MailError(
           "daily_limit",
@@ -214,6 +294,12 @@ export async function sendDraftEmail(
       try {
         messageId = (await transport.sendMail(message)).messageId ?? null;
       } catch (err) {
+        const code = permanentCode(err);
+        if (code && !config.dryRun) {
+          await prisma.sendFailure
+            .create({ data: { address: to, code, message: (err instanceof Error ? err.message : "").slice(0, 300) } })
+            .catch(() => undefined);
+        }
         throw new MailError("send_failed", `The mail server refused it: ${err instanceof Error ? err.message : "unknown error"}`);
       }
       if (config.dryRun) return { dryRun: true, ...outcome, messageId: null };

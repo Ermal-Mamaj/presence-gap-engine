@@ -1,12 +1,16 @@
+import dns from "node:dns";
 import type { Transporter } from "nodemailer";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { addDoNotContact, isDoNotContact, mailStatus, normalizeBlockValue, sendDraftEmail } from "@/lib/mail";
+import { addDoNotContact, domainAcceptsMail, isDoNotContact, mailStatus, normalizeBlockValue, sendDraftEmail } from "@/lib/mail";
 import { createTestDb } from "./helpers/db";
 
 const db = createTestDb();
 const { prisma } = db;
 afterAll(() => db.cleanup());
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
 
 function configure(extra: Record<string, string> = {}) {
   vi.stubEnv("SMTP_URL", "smtp://unused.example");
@@ -30,6 +34,9 @@ function fakeTransport(fail?: string) {
 
 let campaignId: string;
 beforeEach(async () => {
+  // No real DNS in tests: every domain has a mail server unless a test says otherwise.
+  vi.spyOn(dns.promises, "resolveMx").mockResolvedValue([{ exchange: "mx.example", priority: 10 }]);
+  await prisma.sendFailure.deleteMany();
   await prisma.doNotContact.deleteMany();
   await prisma.outreach.deleteMany();
   campaignId = (await prisma.campaign.create({ data: { name: "c", region: "r", niche: "n" } })).id;
@@ -213,5 +220,83 @@ describe("sending: problems found in review", () => {
     const { transport, sent } = fakeTransport();
     await expect(sendDraftEmail(prisma, draft.id, { transport })).rejects.toMatchObject({ kind: "outdated" });
     expect(sent).toHaveLength(0);
+  });
+});
+
+
+describe("domainAcceptsMail", () => {
+  it("accepts a domain with mail servers and refuses one with none", async () => {
+    expect(await domainAcceptsMail("a@x.al", async () => [{}])).toBe(true);
+    expect(await domainAcceptsMail("a@x.al", async () => [])).toBe(false);
+  });
+  it("refuses on a definite 'no such domain' but lets a timeout through", async () => {
+    const fail = (code: string) => async () => {
+      throw Object.assign(new Error(code), { code });
+    };
+    expect(await domainAcceptsMail("a@x.al", fail("ENOTFOUND"))).toBe(false);
+    expect(await domainAcceptsMail("a@x.al", fail("ETIMEOUT"))).toBe(true);
+  });
+});
+
+describe("mail safety", () => {
+  it("refuses an address whose domain has no mail server, and sends nothing", async () => {
+    configure();
+    const draft = await emailDraft();
+    const { transport, sent } = fakeTransport();
+    await expect(sendDraftEmail(prisma, draft.id, { transport, resolveMx: async () => [] })).rejects.toMatchObject({
+      kind: "no_mail_server",
+    });
+    expect(sent).toHaveLength(0);
+  });
+
+  it("records a permanent rejection, and a timeout is not recorded", async () => {
+    configure();
+    const draft = await emailDraft();
+    const rejecting = {
+      sendMail: vi.fn(async () => {
+        throw Object.assign(new Error("550 no such user"), { responseCode: 550 });
+      }),
+    } as unknown as Transporter;
+    await expect(sendDraftEmail(prisma, draft.id, { transport: rejecting })).rejects.toMatchObject({ kind: "send_failed" });
+    expect(await prisma.sendFailure.count()).toBe(1);
+
+    const { transport } = fakeTransport("connect ETIMEDOUT");
+    await expect(sendDraftEmail(prisma, draft.id, { transport })).rejects.toMatchObject({ kind: "send_failed" });
+    expect(await prisma.sendFailure.count()).toBe(1);
+  });
+
+  it("pauses sending after 3 rejections above the limit, and not before", async () => {
+    configure();
+    for (let i = 0; i < 2; i++) await prisma.sendFailure.create({ data: { address: `a${i}@x.al`, code: 550, message: "m" } });
+    expect((await mailStatus(prisma)).paused).toBe(false);
+    await prisma.sendFailure.create({ data: { address: "a3@x.al", code: 550, message: "m" } });
+    const status = await mailStatus(prisma);
+    expect(status).toMatchObject({ paused: true, ready: false, rejectedLastWeek: 3 });
+
+    const draft = await emailDraft();
+    const { transport, sent } = fakeTransport();
+    await expect(sendDraftEmail(prisma, draft.id, { transport })).rejects.toMatchObject({ kind: "paused" });
+    expect(sent).toHaveLength(0);
+  });
+
+  it("does not pause when the rejections are a small share of what was sent, or the limit is 0", async () => {
+    configure();
+    for (let i = 0; i < 3; i++) await prisma.sendFailure.create({ data: { address: `a${i}@x.al`, code: 550, message: "m" } });
+    const lead = await prisma.business.create({ data: { campaignId, name: "L", dedupeKey: "l1" } });
+    for (let i = 0; i < 100; i++) {
+      await prisma.outreach.create({
+        data: { businessId: lead.id, channel: "email", openLine: "o", body: "b", sentAt: new Date(), sentVia: "app_email" },
+      });
+    }
+    expect((await mailStatus(prisma)).paused).toBe(false); // 3 of 103 is under 5%
+    vi.stubEnv("MAIL_BOUNCE_LIMIT", "0");
+    expect((await mailStatus(prisma)).paused).toBe(false);
+  });
+
+  it("ignores rejections older than a week", async () => {
+    configure();
+    const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (let i = 0; i < 3; i++) await prisma.sendFailure.create({ data: { address: `a${i}@x.al`, code: 550, message: "m", createdAt: old } });
+    expect((await mailStatus(prisma)).paused).toBe(false);
   });
 });

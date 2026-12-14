@@ -214,3 +214,15 @@ model DoNotContact {
   reason    String?
   createdAt DateTime @default(now())
 }
+
+// A send the mail server rejected for good (a 5xx answer, e.g. "no such mailbox"),
+// kept so the app can pause sending when too many addresses bounce. See src/lib/mail.ts.
+model SendFailure {
+  id        String   @id @default(cuid())
+  address   String
+  code      Int?
+  message   String
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}
