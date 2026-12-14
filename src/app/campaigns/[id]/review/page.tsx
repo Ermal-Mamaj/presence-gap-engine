@@ -43,6 +43,7 @@ interface MailStatus {
   paused?: boolean;
   rejectedLastWeek?: number;
   dailyLimit: number;
+  warmingUp?: boolean;
   sentLastDay: number;
 }
 
@@ -443,7 +444,7 @@ function CardDetail({
       )}
       {mail?.ready && draft?.channel === "email" && !draft.sentAt && (
         <p className="mt-1 text-xs text-zinc-400">
-          {mail.sentLastDay} of {mail.dailyLimit} emails sent in the last 24 hours. The opt-out line is added when sending.
+          {mail.sentLastDay} of {mail.dailyLimit} emails sent in the last 24 hours{mail.warmingUp ? " (warming up: the limit grows each day)" : ""}. The opt-out line is added when sending.
         </p>
       )}
       {email && !card.doNotContact && (

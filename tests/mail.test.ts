@@ -300,3 +300,47 @@ describe("mail safety", () => {
     expect((await mailStatus(prisma)).paused).toBe(false);
   });
 });
+
+
+describe("footer and warm-up", () => {
+  it("adds the postal address under the opt-out line when set", async () => {
+    configure({ MAIL_POSTAL_ADDRESS: "Rruga 1, Prishtinë" });
+    const draft = await emailDraft();
+    const { transport, sent } = fakeTransport();
+    await sendDraftEmail(prisma, draft.id, { transport });
+    expect(sent[0].text).toBe("Përshëndetje\n\n[opt-out line]\n\nRruga 1, Prishtinë");
+  });
+
+  it("starts at 5 a day and grows by 3 a day, capped at the daily limit", async () => {
+    configure({ MAIL_WARMUP: "1", MAIL_DAILY_LIMIT: "20" });
+    expect((await mailStatus(prisma)).dailyLimit).toBe(5);
+    const lead = await prisma.business.create({ data: { campaignId, name: "L", dedupeKey: "w1" } });
+    const first = new Date("2026-12-01T10:00:00Z");
+    await prisma.outreach.create({
+      data: { businessId: lead.id, channel: "email", openLine: "o", body: "b", sentAt: first, sentVia: "app_email" },
+    });
+    const at = (day: number) => mailStatus(prisma, new Date(first.getTime() + day * 86_400_000 + 1000));
+    expect((await at(0)).dailyLimit).toBe(5);
+    expect((await at(2)).dailyLimit).toBe(11);
+    expect((await at(10)).dailyLimit).toBe(20);
+    expect((await at(2)).warmingUp).toBe(true);
+  });
+
+  it("refuses the sixth email on day one of a warm-up", async () => {
+    configure({ MAIL_WARMUP: "1" });
+    const lead = await prisma.business.create({ data: { campaignId, name: "L", dedupeKey: "w2" } });
+    for (let i = 0; i < 5; i++) {
+      await prisma.outreach.create({
+        data: { businessId: lead.id, channel: "email", openLine: "o", body: "b", sentAt: new Date(), sentVia: "app_email" },
+      });
+    }
+    const draft = await emailDraft();
+    const { transport } = fakeTransport();
+    await expect(sendDraftEmail(prisma, draft.id, { transport })).rejects.toMatchObject({ kind: "daily_limit" });
+  });
+
+  it("has no warm-up unless MAIL_WARMUP=1", async () => {
+    configure({ MAIL_DAILY_LIMIT: "20" });
+    expect((await mailStatus(prisma)).dailyLimit).toBe(20);
+  });
+});
