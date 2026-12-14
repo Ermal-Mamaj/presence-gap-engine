@@ -21,6 +21,11 @@ import { markOutreachSent } from "./leads";
  *   the sending domain's reputation.
  * - MAIL_DRY_RUN=1: build the email exactly as it would be sent, but don't
  *   send it or mark it sent.
+ * - MAIL_POSTAL_ADDRESS: optional. A postal address added under the opt-out
+ *   line; some countries' rules (CAN-SPAM, for one) require it.
+ * - MAIL_WARMUP=1: optional. A new mailbox that suddenly sends 20 a day looks
+ *   like spam. With this on, the limit starts at 5 a day and grows by 3 each
+ *   day since the first email the app sent, up to MAIL_DAILY_LIMIT.
  * - MAIL_BOUNCE_LIMIT: percent of the last 7 days' attempts the server may
  *   reject for good before sending pauses, default 5 (and at least 3
  *   rejections). Set 0 to turn the pause off.
@@ -32,6 +37,8 @@ export interface MailConfig {
   smtpUrl: string | null;
   from: string | null;
   optOut: string | null;
+  postalAddress: string | null;
+  warmup: boolean;
   dailyLimit: number;
   dryRun: boolean;
   bouncePercent: number;
@@ -44,6 +51,8 @@ export function mailConfig(): MailConfig {
     smtpUrl: process.env.SMTP_URL?.trim() || null,
     from: process.env.MAIL_FROM?.trim() || null,
     optOut: process.env.MAIL_OPT_OUT?.trim() || null,
+    postalAddress: process.env.MAIL_POSTAL_ADDRESS?.trim() || null,
+    warmup: process.env.MAIL_WARMUP === "1",
     dailyLimit: Number.isInteger(limit) && limit > 0 ? limit : 20,
     dryRun: process.env.MAIL_DRY_RUN === "1",
     bouncePercent: Number.isFinite(bounce) && bounce >= 0 ? bounce : 5,
@@ -119,12 +128,29 @@ function permanentCode(err: unknown): number | null {
   return typeof code === "number" && code >= 500 && code < 600 ? code : null;
 }
 
+const WARMUP_START = 5;
+const WARMUP_STEP = 3;
+
+/** How many emails may go out per 24 hours today: the daily limit, or less while a new mailbox warms up. */
+export async function effectiveDailyLimit(prisma: PrismaClient, config: MailConfig, now: Date): Promise<number> {
+  if (!config.warmup) return config.dailyLimit;
+  const first = await prisma.outreach.findFirst({
+    where: { sentVia: "app_email", sentAt: { not: null } },
+    orderBy: { sentAt: "asc" },
+    select: { sentAt: true },
+  });
+  const days = first?.sentAt ? Math.max(0, Math.floor((now.getTime() - first.sentAt.getTime()) / DAY_MS)) : 0;
+  return Math.min(config.dailyLimit, WARMUP_START + WARMUP_STEP * days);
+}
+
 export interface MailStatus {
   ready: boolean;
   dryRun: boolean;
   from: string | null;
   missing: string[];
   dailyLimit: number;
+  /** MAIL_WARMUP is on, so dailyLimit may be lower than MAIL_DAILY_LIMIT. */
+  warmingUp: boolean;
   sentLastDay: number;
   /** Sending is paused because too many recent addresses were rejected for good. */
   paused: boolean;
@@ -143,7 +169,8 @@ export async function mailStatus(prisma: PrismaClient, now = new Date()): Promis
     dryRun: config.dryRun,
     from: config.from,
     missing,
-    dailyLimit: config.dailyLimit,
+    dailyLimit: await effectiveDailyLimit(prisma, config, now),
+    warmingUp: config.warmup,
     sentLastDay: await sentInLastDay(prisma, now),
   };
 }
@@ -265,7 +292,7 @@ export async function sendDraftEmail(
       throw new MailError("no_mail_server", `${to.split("@")[1]} has no mail server, so ${to} can't receive email.`);
     }
     const subject = draft.subject ?? "";
-    const text = `${draft.body}\n\n${config.optOut}`;
+    const text = [draft.body, config.optOut, config.postalAddress].filter(Boolean).join("\n\n");
     const message = {
       from: config.from!,
       to,
@@ -284,10 +311,13 @@ export async function sendDraftEmail(
           "Sending is paused: too many recent addresses were rejected by their mail servers. Check the addresses, or raise MAIL_BOUNCE_LIMIT."
         );
       }
-      if ((await sentInLastDay(prisma, now)) >= config.dailyLimit) {
+      const limit = await effectiveDailyLimit(prisma, config, now);
+      if ((await sentInLastDay(prisma, now)) >= limit) {
         throw new MailError(
           "daily_limit",
-          `The limit of ${config.dailyLimit} emails per 24 hours is reached. Try again later, or raise MAIL_DAILY_LIMIT.`
+          config.warmup && limit < config.dailyLimit
+            ? `The warm-up limit of ${limit} emails per 24 hours is reached; it grows each day. Try again later.`
+            : `The limit of ${limit} emails per 24 hours is reached. Try again later, or raise MAIL_DAILY_LIMIT.`
         );
       }
       let messageId: string | null;
